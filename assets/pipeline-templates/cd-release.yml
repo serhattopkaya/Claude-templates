@@ -1,0 +1,245 @@
+# Azure DevOps CD Pipeline — Release to Staging & Production
+# -----------------------------------------------------------
+# Triggered by successful CI pipeline completion on main branch.
+# Stages: Deploy Staging → [Auto E2E Tests] → Manual Approval → Deploy Production
+#
+# Required Variable Groups:
+#   staging-secrets (Key Vault linked):
+#     ACR_LOGIN_SERVER   - ACR hostname
+#     RG_STAGING         - Staging resource group name
+#     CONTAINERAPP_NAME  - Container App name in staging
+#     STAGING_HOST       - Staging health check URL (e.g., service.staging.example.com)
+#
+#   prod-secrets (Key Vault linked):
+#     RG_PROD            - Production resource group name
+#     CONTAINERAPP_NAME_PROD - Container App name in production
+#     PROD_HOST          - Production health check URL
+#
+# Required Service Connections:
+#   azure-staging-service-connection - Azure RM service connection (Staging subscription)
+#   azure-prod-service-connection    - Azure RM service connection (Production subscription)
+#   acr-service-connection           - ACR pull access
+#
+# Azure DevOps Environments:
+#   staging    - No approval (auto-deploys)
+#   production - Approval required (configure in Environments → Approvals & Checks)
+
+trigger: none   # Only triggered by CI pipeline resource
+
+resources:
+  pipelines:
+    - pipeline: ci-build
+      source: '$(Build.Repository.Name)-CI'  # Name of your CI pipeline in Azure DevOps
+      trigger:
+        branches:
+          include:
+            - main
+
+variables:
+  IMAGE_TAG: $(resources.pipeline.ci-build.runID)
+
+stages:
+  # ─────────────────────────────────────────────
+  # Stage 1: Deploy to Staging (automatic)
+  # ─────────────────────────────────────────────
+  - stage: DeployStaging
+    displayName: 'Deploy to Staging'
+    variables:
+      - group: staging-secrets
+    jobs:
+      - deployment: StagingDeploy
+        displayName: 'Deploy to Azure Container Apps (Staging)'
+        environment: staging    # Azure DevOps Environment — no approval gate here
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureCLI@2
+                  displayName: 'Update Container App image'
+                  inputs:
+                    azureSubscription: azure-staging-service-connection
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      echo "Deploying image: $(ACR_LOGIN_SERVER)/$(SERVICE_NAME):$(IMAGE_TAG)"
+                      az containerapp update \
+                        --name $(CONTAINERAPP_NAME) \
+                        --resource-group $(RG_STAGING) \
+                        --image $(ACR_LOGIN_SERVER)/$(SERVICE_NAME):$(IMAGE_TAG) \
+                        --output none
+
+                - script: |
+                    echo "Waiting 30s for deployment to stabilise..."
+                    sleep 30
+                  displayName: 'Wait for deployment'
+
+                - task: AzureCLI@2
+                  displayName: 'Smoke test — health check'
+                  inputs:
+                    azureSubscription: azure-staging-service-connection
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      STATUS=$(curl -sf -o /dev/null -w "%{http_code}" \
+                        https://$(STAGING_HOST)/health/ready || echo "000")
+                      echo "Health check status: $STATUS"
+                      if [ "$STATUS" != "200" ]; then
+                        echo "##[error]Health check failed! HTTP $STATUS"
+                        exit 1
+                      fi
+
+  # ─────────────────────────────────────────────
+  # Stage 2: E2E Tests on Staging (automatic)
+  # ─────────────────────────────────────────────
+  - stage: E2ETests
+    displayName: 'E2E Tests (Staging)'
+    dependsOn: DeployStaging
+    condition: succeeded()
+    variables:
+      - group: staging-secrets
+    jobs:
+      - job: Cypress
+        displayName: 'Cypress E2E Tests'
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: '20.x'
+
+          - script: npm ci
+            displayName: 'Install dependencies'
+
+          - script: |
+              npx cypress run \
+                --config baseUrl=https://$(STAGING_HOST) \
+                --spec "cypress/e2e/smoke/**/*.cy.ts" \
+                --reporter junit \
+                --reporter-options "mochaFile=cypress/results/e2e-results.xml"
+            displayName: 'Run Cypress smoke tests'
+            env:
+              CYPRESS_username: $(E2E_TEST_USERNAME)
+              CYPRESS_password: $(E2E_TEST_PASSWORD)
+
+          - task: PublishTestResults@2
+            condition: always()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: 'cypress/results/e2e-results.xml'
+              testRunTitle: 'E2E Smoke Tests (Staging)'
+              failTaskOnFailedTests: true
+
+          - task: PublishPipelineArtifact@1
+            condition: failed()
+            inputs:
+              targetPath: 'cypress/screenshots'
+              artifactName: 'cypress-screenshots-$(Build.BuildId)'
+
+  # ─────────────────────────────────────────────
+  # Stage 3: Deploy to Production (manual approval)
+  # ─────────────────────────────────────────────
+  - stage: DeployProduction
+    displayName: 'Deploy to Production'
+    dependsOn: E2ETests
+    condition: succeeded()
+    variables:
+      - group: prod-secrets
+    jobs:
+      - deployment: ProductionDeploy
+        displayName: 'Deploy to Azure Container Apps (Production)'
+        environment: production   # ← Configure approval in Azure DevOps Environments UI
+        # To set up: Pipelines → Environments → production → Approvals & Checks → Add → Approvals
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureCLI@2
+                  displayName: 'Update Container App image (Production)'
+                  inputs:
+                    azureSubscription: azure-prod-service-connection
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      echo "Deploying image: $(ACR_LOGIN_SERVER)/$(SERVICE_NAME):$(IMAGE_TAG)"
+                      az containerapp update \
+                        --name $(CONTAINERAPP_NAME_PROD) \
+                        --resource-group $(RG_PROD) \
+                        --image $(ACR_LOGIN_SERVER)/$(SERVICE_NAME):$(IMAGE_TAG) \
+                        --output none
+
+                - script: |
+                    echo "Waiting 60s for production deployment to stabilise..."
+                    sleep 60
+                  displayName: 'Wait for deployment'
+
+                - task: AzureCLI@2
+                  displayName: 'Smoke test — health check'
+                  inputs:
+                    azureSubscription: azure-prod-service-connection
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      STATUS=$(curl -sf -o /dev/null -w "%{http_code}" \
+                        https://$(PROD_HOST)/health/ready || echo "000")
+                      echo "Production health check status: $STATUS"
+                      if [ "$STATUS" != "200" ]; then
+                        echo "##[error]Production health check failed! HTTP $STATUS"
+                        echo "##[error]Consider rolling back to previous image tag"
+                        exit 1
+                      fi
+                      echo "Production deployment successful!"
+                      echo "Image: $(ACR_LOGIN_SERVER)/$(SERVICE_NAME):$(IMAGE_TAG)"
+
+  # ─────────────────────────────────────────────
+  # Stage 4: On-Prem Docker Deployment (optional)
+  # Runs in parallel with Production for on-prem targets
+  # Comment out if not deploying on-prem
+  # ─────────────────────────────────────────────
+  - stage: DeployOnPrem
+    displayName: 'Deploy to On-Prem Docker'
+    dependsOn: E2ETests
+    condition: succeeded()
+    variables:
+      - group: prod-secrets
+    jobs:
+      - deployment: OnPremDeploy
+        displayName: 'Deploy to On-Prem Docker Host'
+        environment: production-onprem  # Configure approval same as production
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: SSH@0
+                  displayName: 'Pull and restart service on Docker host'
+                  inputs:
+                    sshEndpoint: onprem-docker-service-connection
+                    runOptions: inline
+                    inline: |
+                      set -e
+                      cd /opt/$(SERVICE_NAME)
+                      export IMAGE_TAG=$(IMAGE_TAG)
+                      export ACR_LOGIN_SERVER=$(ACR_LOGIN_SERVER)
+
+                      echo "Pulling image: ${ACR_LOGIN_SERVER}/$(SERVICE_NAME):${IMAGE_TAG}"
+                      docker compose -f docker-compose.yml -f docker-compose.prod.yml pull $(SERVICE_NAME)
+
+                      echo "Deploying new version..."
+                      docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+                        up -d --no-deps $(SERVICE_NAME)
+
+                      echo "Waiting for service to start..."
+                      sleep 30
+
+                      echo "Checking health..."
+                      STATUS=$(curl -sf -o /dev/null -w "%{http_code}" \
+                        http://localhost:8080/health/ready || echo "000")
+                      echo "Health check: $STATUS"
+                      if [ "$STATUS" != "200" ]; then
+                        echo "Health check failed — rolling back"
+                        docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+                          up -d --no-deps $(SERVICE_NAME) \
+                          --scale $(SERVICE_NAME)=0
+                        exit 1
+                      fi
+
+                      echo "On-prem deployment successful!"

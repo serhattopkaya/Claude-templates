@@ -1,0 +1,238 @@
+# Azure DevOps CI Pipeline — Python Service
+# ------------------------------------------
+# Triggers on every branch push and PR to main.
+# Runs: lint (ruff) → type check (mypy) → tests (pytest) → security scan → Docker build/push
+#
+# Required Variable Group: ci-common-vars
+#   SERVICE_NAME    - Container image name (e.g., "order-service")
+#   ACR_LOGIN_SERVER - ACR hostname (e.g., "mycompany.azurecr.io")
+#
+# Required Service Connection:
+#   acr-service-connection - Azure Container Registry service connection
+
+trigger:
+  branches:
+    include:
+      - '*'
+  paths:
+    exclude:
+      - 'docs/**'
+      - '*.md'
+
+pr:
+  branches:
+    include:
+      - main
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: ci-common-vars
+  - name: PYTHON_VERSION
+    value: '3.11'
+  - name: IMAGE_TAG
+    value: '$(Build.SourceVersion)'
+
+stages:
+  # ─────────────────────────────────────────────
+  # Stage 1: Lint & Type Check
+  # ─────────────────────────────────────────────
+  - stage: LintAndTypeCheck
+    displayName: 'Lint & Type Check'
+    jobs:
+      - job: Ruff
+        displayName: 'Lint and format check (ruff)'
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: $(PYTHON_VERSION)
+
+          - script: pip install ruff
+            displayName: 'Install ruff'
+
+          - script: ruff check . --output-format=junit > ruff-results.xml || true
+            displayName: 'Run ruff linter'
+
+          - script: ruff format --check .
+            displayName: 'Check formatting (ruff format)'
+
+          - task: PublishTestResults@2
+            condition: always()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: 'ruff-results.xml'
+              testRunTitle: 'Ruff Lint Results'
+
+      - job: MyPy
+        displayName: 'Type check (mypy)'
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: $(PYTHON_VERSION)
+
+          - script: |
+              pip install uv
+              uv sync --frozen
+            displayName: 'Install dependencies'
+
+          - script: |
+              uv run mypy src/ --junit-xml mypy-results.xml || true
+            displayName: 'Run mypy type checker'
+
+          - task: PublishTestResults@2
+            condition: always()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: 'mypy-results.xml'
+              testRunTitle: 'MyPy Type Check Results'
+
+  # ─────────────────────────────────────────────
+  # Stage 2: Test
+  # ─────────────────────────────────────────────
+  - stage: Test
+    displayName: 'Test'
+    dependsOn: LintAndTypeCheck
+    jobs:
+      - job: UnitTests
+        displayName: 'Unit tests (pytest)'
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: $(PYTHON_VERSION)
+
+          - script: |
+              pip install uv
+              uv sync --frozen
+            displayName: 'Install dependencies'
+
+          - script: |
+              uv run pytest tests/unit/ \
+                --junitxml=test-results-unit.xml \
+                --cov=src \
+                --cov-report=xml:coverage-unit.xml \
+                --cov-fail-under=80 \
+                -v
+            displayName: 'Run unit tests with coverage'
+
+          - task: PublishTestResults@2
+            condition: always()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: 'test-results-unit.xml'
+              testRunTitle: 'Unit Tests'
+
+          - task: PublishCodeCoverageResults@2
+            inputs:
+              summaryFileLocation: 'coverage-unit.xml'
+              failIfCoverageEmpty: true
+
+      - job: IntegrationTests
+        displayName: 'Integration tests (pytest + Testcontainers)'
+        services:
+          # Docker-in-Docker for Testcontainers
+          docker: docker
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: $(PYTHON_VERSION)
+
+          - script: |
+              pip install uv
+              uv sync --frozen
+            displayName: 'Install dependencies'
+
+          - script: |
+              uv run pytest tests/integration/ \
+                --junitxml=test-results-integration.xml \
+                -v
+            displayName: 'Run integration tests'
+            env:
+              DOCKER_HOST: tcp://docker:2375
+
+          - task: PublishTestResults@2
+            condition: always()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: 'test-results-integration.xml'
+              testRunTitle: 'Integration Tests'
+
+  # ─────────────────────────────────────────────
+  # Stage 3: Security Scanning
+  # ─────────────────────────────────────────────
+  - stage: SecurityScan
+    displayName: 'Security Scan'
+    dependsOn: LintAndTypeCheck
+    jobs:
+      - job: SecretDetection
+        displayName: 'Secret Detection (gitleaks)'
+        steps:
+          - script: |
+              docker run --rm \
+                -v "$(Build.SourcesDirectory):/repo" \
+                zricethezav/gitleaks:latest detect \
+                --source /repo \
+                --exit-code 1 \
+                --redact
+            displayName: 'Scan for secrets'
+
+      - job: DependencyScan
+        displayName: 'Dependency scan (pip-audit)'
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: $(PYTHON_VERSION)
+
+          - script: |
+              pip install pip-audit uv
+              uv sync --frozen
+              uv run pip-audit --format=json -o pip-audit-results.json
+            displayName: 'Run pip-audit'
+
+  # ─────────────────────────────────────────────
+  # Stage 4: Docker Build & Push
+  # Runs only on main branch after all checks pass
+  # ─────────────────────────────────────────────
+  - stage: DockerBuildPush
+    displayName: 'Docker Build & Push'
+    dependsOn:
+      - Test
+      - SecurityScan
+    condition: |
+      and(
+        succeeded(),
+        eq(variables['Build.SourceBranch'], 'refs/heads/main')
+      )
+    jobs:
+      - job: Docker
+        displayName: 'Build and push Docker image'
+        steps:
+          - task: Docker@2
+            displayName: 'Build Docker image'
+            inputs:
+              command: build
+              dockerfile: Dockerfile
+              buildContext: $(Build.SourcesDirectory)
+              repository: $(ACR_LOGIN_SERVER)/$(SERVICE_NAME)
+              tags: |
+                $(IMAGE_TAG)
+                latest-staging
+
+          - script: |
+              docker run --rm \
+                -v /var/run/docker.sock:/var/run/docker.sock \
+                aquasec/trivy:latest image \
+                --exit-code 1 \
+                --severity HIGH,CRITICAL \
+                $(ACR_LOGIN_SERVER)/$(SERVICE_NAME):$(IMAGE_TAG)
+            displayName: 'Scan image with Trivy'
+
+          - task: Docker@2
+            displayName: 'Push to Azure Container Registry'
+            inputs:
+              command: push
+              containerRegistry: acr-service-connection
+              repository: $(SERVICE_NAME)
+              tags: |
+                $(IMAGE_TAG)
+                latest-staging

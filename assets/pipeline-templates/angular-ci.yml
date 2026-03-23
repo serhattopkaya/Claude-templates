@@ -1,0 +1,221 @@
+# Azure DevOps CI Pipeline — Angular Frontend
+# ---------------------------------------------
+# Triggers on every branch push and PR to main.
+# Runs: lint (ESLint) → unit tests (Jest) → build → security scan → Docker build/push
+#
+# Required Variable Group: ci-common-vars
+#   SERVICE_NAME    - Container image name (e.g., "frontend")
+#   ACR_LOGIN_SERVER - ACR hostname (e.g., "mycompany.azurecr.io")
+#
+# Required Service Connection:
+#   acr-service-connection - Azure Container Registry service connection
+
+trigger:
+  branches:
+    include:
+      - '*'
+  paths:
+    exclude:
+      - 'docs/**'
+      - '*.md'
+
+pr:
+  branches:
+    include:
+      - main
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: ci-common-vars
+  - name: NODE_VERSION
+    value: '20.x'
+  - name: IMAGE_TAG
+    value: '$(Build.SourceVersion)'
+
+stages:
+  # ─────────────────────────────────────────────
+  # Stage 1: Lint
+  # ─────────────────────────────────────────────
+  - stage: Lint
+    displayName: 'Lint'
+    jobs:
+      - job: ESLint
+        displayName: 'ESLint + Prettier check'
+        steps:
+          - task: NodeTool@0
+            displayName: 'Install Node.js $(NODE_VERSION)'
+            inputs:
+              versionSpec: $(NODE_VERSION)
+
+          - script: npm ci
+            displayName: 'Install dependencies (npm ci)'
+
+          - script: npm run lint -- --format junit --output-file eslint-results.xml || true
+            displayName: 'Run ESLint'
+
+          - script: npx prettier --check "src/**/*.{ts,html,scss,json}"
+            displayName: 'Check formatting (Prettier)'
+
+          - task: PublishTestResults@2
+            condition: always()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: 'eslint-results.xml'
+              testRunTitle: 'ESLint Results'
+
+  # ─────────────────────────────────────────────
+  # Stage 2: Unit Tests
+  # ─────────────────────────────────────────────
+  - stage: Test
+    displayName: 'Unit Tests'
+    dependsOn: Lint
+    jobs:
+      - job: Jest
+        displayName: 'Jest unit tests'
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: $(NODE_VERSION)
+
+          - script: npm ci
+            displayName: 'Install dependencies'
+
+          - script: |
+              npm test -- \
+                --ci \
+                --coverage \
+                --coverageReporters=cobertura \
+                --coverageDirectory=$(Agent.TempDirectory)/coverage \
+                --reporters=default \
+                --reporters=jest-junit
+            displayName: 'Run Jest tests with coverage'
+            env:
+              JEST_JUNIT_OUTPUT_DIR: $(Agent.TempDirectory)/test-results
+              JEST_JUNIT_OUTPUT_NAME: jest-results.xml
+
+          - task: PublishTestResults@2
+            condition: always()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: '$(Agent.TempDirectory)/test-results/jest-results.xml'
+              testRunTitle: 'Angular Unit Tests'
+              failTaskOnFailedTests: true
+
+          - task: PublishCodeCoverageResults@2
+            inputs:
+              summaryFileLocation: '$(Agent.TempDirectory)/coverage/cobertura-coverage.xml'
+              failIfCoverageEmpty: true
+
+  # ─────────────────────────────────────────────
+  # Stage 3: Build
+  # ─────────────────────────────────────────────
+  - stage: Build
+    displayName: 'Production Build'
+    dependsOn: Test
+    jobs:
+      - job: NgBuild
+        displayName: 'Angular production build'
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: $(NODE_VERSION)
+
+          - script: npm ci
+            displayName: 'Install dependencies'
+
+          - script: npm run build -- --configuration production
+            displayName: 'Build for production'
+
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish build artifact'
+            inputs:
+              targetPath: dist/
+              artifactName: angular-build
+
+  # ─────────────────────────────────────────────
+  # Stage 4: Security Scanning
+  # ─────────────────────────────────────────────
+  - stage: SecurityScan
+    displayName: 'Security Scan'
+    dependsOn: Lint
+    jobs:
+      - job: SecretDetection
+        displayName: 'Secret Detection (gitleaks)'
+        steps:
+          - script: |
+              docker run --rm \
+                -v "$(Build.SourcesDirectory):/repo" \
+                zricethezav/gitleaks:latest detect \
+                --source /repo \
+                --exit-code 1 \
+                --redact
+            displayName: 'Scan for secrets'
+
+      - job: NpmAudit
+        displayName: 'npm audit'
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: $(NODE_VERSION)
+
+          - script: npm ci
+          - script: |
+              npm audit --audit-level=high --json > npm-audit.json || true
+              # Fail on high/critical
+              npm audit --audit-level=high
+            displayName: 'Run npm audit'
+
+  # ─────────────────────────────────────────────
+  # Stage 5: Docker Build & Push
+  # Runs only on main branch after all stages pass
+  # ─────────────────────────────────────────────
+  - stage: DockerBuildPush
+    displayName: 'Docker Build & Push'
+    dependsOn:
+      - Build
+      - SecurityScan
+    condition: |
+      and(
+        succeeded(),
+        eq(variables['Build.SourceBranch'], 'refs/heads/main')
+      )
+    jobs:
+      - job: Docker
+        displayName: 'Build and push Docker image'
+        steps:
+          - task: DownloadPipelineArtifact@2
+            inputs:
+              artifactName: angular-build
+              targetPath: dist/
+
+          - task: Docker@2
+            displayName: 'Build Docker image (nginx serving Angular)'
+            inputs:
+              command: build
+              dockerfile: Dockerfile
+              buildContext: $(Build.SourcesDirectory)
+              repository: $(ACR_LOGIN_SERVER)/$(SERVICE_NAME)
+              tags: |
+                $(IMAGE_TAG)
+                latest-staging
+
+          - script: |
+              docker run --rm \
+                -v /var/run/docker.sock:/var/run/docker.sock \
+                aquasec/trivy:latest image \
+                --exit-code 1 \
+                --severity HIGH,CRITICAL \
+                $(ACR_LOGIN_SERVER)/$(SERVICE_NAME):$(IMAGE_TAG)
+            displayName: 'Scan image with Trivy'
+
+          - task: Docker@2
+            displayName: 'Push to Azure Container Registry'
+            inputs:
+              command: push
+              containerRegistry: acr-service-connection
+              repository: $(SERVICE_NAME)
+              tags: |
+                $(IMAGE_TAG)
+                latest-staging

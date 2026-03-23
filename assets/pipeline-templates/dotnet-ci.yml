@@ -1,0 +1,189 @@
+# Azure DevOps CI Pipeline — .NET (C#) Service
+# -----------------------------------------------
+# Triggers on every branch push and PR to main.
+# Runs: build → unit tests → integration tests → coverage → security scan → Docker build/push
+#
+# Required Variable Group: ci-common-vars
+#   SERVICE_NAME    - Container image name (e.g., "user-service")
+#   ACR_LOGIN_SERVER - ACR hostname (e.g., "mycompany.azurecr.io")
+#
+# Required Service Connection:
+#   acr-service-connection - Azure Container Registry service connection
+
+trigger:
+  branches:
+    include:
+      - '*'
+  paths:
+    exclude:
+      - 'docs/**'
+      - '*.md'
+
+pr:
+  branches:
+    include:
+      - main
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: ci-common-vars
+  - name: DOTNET_VERSION
+    value: '8.x'
+  - name: BUILD_CONFIGURATION
+    value: 'Release'
+  - name: TEST_RESULTS_DIR
+    value: '$(Agent.TempDirectory)/TestResults'
+  - name: IMAGE_TAG
+    value: '$(Build.SourceVersion)'
+
+stages:
+  # ─────────────────────────────────────────────
+  # Stage 1: Build & Test
+  # ─────────────────────────────────────────────
+  - stage: BuildAndTest
+    displayName: 'Build & Test'
+    jobs:
+      - job: Build
+        displayName: 'Build, Lint, and Test'
+        steps:
+          - task: UseDotNet@2
+            displayName: 'Install .NET $(DOTNET_VERSION) SDK'
+            inputs:
+              version: $(DOTNET_VERSION)
+              includePreviewVersions: false
+
+          - script: dotnet restore --locked-mode
+            displayName: 'Restore packages (locked)'
+
+          - script: |
+              dotnet format --verify-no-changes --severity error
+            displayName: 'Check code formatting (dotnet format)'
+            continueOnError: false
+
+          - script: |
+              dotnet build --no-restore -c $(BUILD_CONFIGURATION) \
+                /p:TreatWarningsAsErrors=true
+            displayName: 'Build (Release, warnings as errors)'
+
+          - script: |
+              dotnet test --no-build -c $(BUILD_CONFIGURATION) \
+                --filter "Category!=Integration" \
+                --collect:"XPlat Code Coverage" \
+                --results-directory $(TEST_RESULTS_DIR)/unit \
+                --logger "trx;LogFileName=unit-results.trx" \
+                -- DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=cobertura
+            displayName: 'Run unit tests'
+
+          - script: |
+              dotnet test --no-build -c $(BUILD_CONFIGURATION) \
+                --filter "Category=Integration" \
+                --collect:"XPlat Code Coverage" \
+                --results-directory $(TEST_RESULTS_DIR)/integration \
+                --logger "trx;LogFileName=integration-results.trx" \
+                -- DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=cobertura
+            displayName: 'Run integration tests'
+
+          - task: PublishTestResults@2
+            displayName: 'Publish test results'
+            condition: always()
+            inputs:
+              testResultsFormat: VSTest
+              testResultsFiles: '$(TEST_RESULTS_DIR)/**/*.trx'
+              mergeTestResults: true
+              failTaskOnFailedTests: true
+
+          - task: PublishCodeCoverageResults@2
+            displayName: 'Publish code coverage'
+            inputs:
+              summaryFileLocation: '$(TEST_RESULTS_DIR)/**/coverage.cobertura.xml'
+              failIfCoverageEmpty: true
+            # Coverage threshold enforced by the project's .runsettings or coverlet threshold
+
+  # ─────────────────────────────────────────────
+  # Stage 2: Security Scanning
+  # ─────────────────────────────────────────────
+  - stage: SecurityScan
+    displayName: 'Security Scan'
+    dependsOn: BuildAndTest
+    jobs:
+      - job: SecretDetection
+        displayName: 'Secret Detection (gitleaks)'
+        steps:
+          - script: |
+              docker run --rm \
+                -v "$(Build.SourcesDirectory):/repo" \
+                zricethezav/gitleaks:latest detect \
+                --source /repo \
+                --exit-code 1 \
+                --redact
+            displayName: 'Scan for secrets with gitleaks'
+
+      - job: DependencyScan
+        displayName: 'Dependency Vulnerability Scan'
+        steps:
+          - task: dependency-check-build-task@6
+            displayName: 'OWASP Dependency Check'
+            inputs:
+              projectName: '$(Build.Repository.Name)'
+              scanPath: '$(Build.SourcesDirectory)'
+              format: 'JUNIT'
+              failOnCVSS: '7'
+              suppressionPath: 'dependency-check-suppressions.xml'
+          - task: PublishTestResults@2
+            condition: always()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: '**/dependency-check*.xml'
+
+  # ─────────────────────────────────────────────
+  # Stage 3: Docker Build & Push
+  # Runs only on main branch after all checks pass
+  # ─────────────────────────────────────────────
+  - stage: DockerBuildPush
+    displayName: 'Docker Build & Push'
+    dependsOn:
+      - BuildAndTest
+      - SecurityScan
+    condition: |
+      and(
+        succeeded(),
+        eq(variables['Build.SourceBranch'], 'refs/heads/main')
+      )
+    jobs:
+      - job: Docker
+        displayName: 'Build and push Docker image'
+        steps:
+          - task: Docker@2
+            displayName: 'Build Docker image'
+            inputs:
+              command: build
+              dockerfile: Dockerfile
+              buildContext: $(Build.SourcesDirectory)
+              repository: $(ACR_LOGIN_SERVER)/$(SERVICE_NAME)
+              tags: |
+                $(IMAGE_TAG)
+                latest-staging
+
+          - task: Docker@2
+            displayName: 'Scan image with Trivy'
+            inputs:
+              command: run
+              arguments: |
+                --rm
+                -v /var/run/docker.sock:/var/run/docker.sock
+                aquasec/trivy:latest image
+                --exit-code 1
+                --severity HIGH,CRITICAL
+                $(ACR_LOGIN_SERVER)/$(SERVICE_NAME):$(IMAGE_TAG)
+
+          - task: Docker@2
+            displayName: 'Push to Azure Container Registry'
+            inputs:
+              command: push
+              containerRegistry: acr-service-connection
+              repository: $(SERVICE_NAME)
+              tags: |
+                $(IMAGE_TAG)
+                latest-staging
